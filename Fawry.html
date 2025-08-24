@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <title>Fawry Express Checkout (Single Page)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <style>
+    :root { --brand:#0086DC; }
+    body { font-family: system-ui, Arial, sans-serif; margin: 2rem; line-height:1.45; }
+    h1 { margin:0 0 .5rem 0; }
+    .muted { color:#666; }
+    button { padding:.8rem 1.2rem; border:0; border-radius:.5rem; font-weight:600; cursor:pointer; }
+    .primary { background:var(--brand); color:#fff; }
+    .row { display:flex; gap:1rem; align-items:center; flex-wrap:wrap; }
+    pre { background:#f6f8fa; padding:1rem; border-radius:.5rem; overflow:auto; }
+    .ok { color: #0a7c2f; }
+    .warn { color: #a15b00; }
+    .err { color:#b00020; }
+  </style>
+</head>
+<body>
+
+<h1>Pay with Fawry</h1>
+<p class="muted">Staging demo that posts to <code>/fawrypay-api/api/payments/init</code>, redirects to Fawry, then verifies the return.</p>
+
+<div class="row" style="margin:1rem 0;">
+  <button class="primary" id="payBtn">Pay with Fawry</button>
+  <button id="resetBtn" title="Clear query string and reload">Reset</button>
+</div>
+
+<div id="status"></div>
+
+<hr/>
+<details>
+  <summary><strong>Debug Payloads</strong></summary>
+  <div id="debug"></div>
+</details>
+
+<script>
+/* ========================
+   CONFIG — REPLACE THESE
+   ======================== */
+const ENV = "staging"; // "staging" | "production"
+const MERCHANT_CODE = 770000020654;
+const SECURE_KEY    = "cfd894c8-91c6-410b-ab9d-a10f5e7879d9"; // ⚠️ Browser-only for staging; move server-side in production
+
+// Where Fawry should return after payment (this same page is simplest)
+const RETURN_URL = "https://google.com;"
+
+// Items shown at Fawry (update to your real items)
+const CHARGE_ITEMS = [
+  { itemId: "SVC001", description: "Selected Services", price: 100.00, quantity: 1 }
+];
+
+// Optional customer info
+const CUSTOMER = {
+  customerMobile: "",
+  customerEmail:  "",
+  customerName:   "",
+  customerProfileId: "" // e.g., internal user id
+};
+
+// Fawry endpoints
+const INIT_ENDPOINT = ENV === "staging"
+  ? "https://atfawry.fawrystaging.com/fawrypay-api/api/payments/init"
+  : "https://atfawry.com/fawrypay-api/api/payments/init";
+
+/* ========================
+   UTILITIES
+   ======================== */
+function twoDp(n){ return Number(n).toFixed(2); }
+async function sha256Hex(s){
+  const enc = new TextEncoder().encode(s);
+  const buf = await crypto.subtle.digest("SHA-256", enc);
+  return [...new Uint8Array(buf)].map(b=>b.toString(16).padStart(2,"0")).join("");
+}
+function qparams(){ return Object.fromEntries(new URLSearchParams(location.search).entries()); }
+function setStatus(html){ document.getElementById("status").innerHTML = html; }
+function setDebug(obj,label){
+  const el = document.getElementById("debug");
+  const block = document.createElement("div");
+  block.innerHTML = `<h4>${label||"Debug"}</h4><pre>${escapeHtml(JSON.stringify(obj,null,2))}</pre>`;
+  el.appendChild(block);
+}
+function escapeHtml(s){ return s.replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
+
+/* ========================
+   SIGNATURES
+   ======================== */
+
+// Request signature (init):
+// merchantCode + merchantRefNum + (customerProfileId or "")
+// + returnUrl + (for each item sorted by itemId: itemId + quantity + price(2dp))
+// + secureKey  => SHA-256 hex
+async function buildRequestSignature({merchantCode, merchantRefNum, customerProfileId, returnUrl, chargeItems}){
+  const itemsSorted = [...chargeItems].sort((a,b)=> a.itemId.localeCompare(b.itemId));
+  let itemsConcat = "";
+  for (const it of itemsSorted){
+    itemsConcat += `${it.itemId}${it.quantity}${twoDp(it.price)}`;
+  }
+  const base =
+    merchantCode +
+    merchantRefNum +
+    (customerProfileId || "") +
+    returnUrl +
+    itemsConcat +
+    SECURE_KEY;
+  return sha256Hex(base);
+}
+
+// Return signature (verify on redirect):
+// SHA256(
+//  referenceNumber(if any) + merchantRefNumber + paymentAmount(2dp) + orderAmount(2dp)
+//  + orderStatus + paymentMethod + fawryFees(2dp if) + shippingFees(2dp if)
+//  + authNumber(if) + customerMail(if) + customerMobile(if) + secureKey )
+async function verifyReturnSignature(q){
+  const s = (v) => (v ?? "");
+  const two = (v) => (v ? twoDp(v) : "");
+  const base =
+    s(q.referenceNumber) +
+    s(q.merchantRefNumber) +
+    two(q.paymentAmount) +
+    two(q.orderAmount) +
+    s(q.orderStatus) +
+    s(q.paymentMethod) +
+    two(q.fawryFees) +
+    two(q.shippingFees) +
+    s(q.authNumber) +
+    s(q.customerMail) +
+    s(q.customerMobile) +
+    SECURE_KEY;
+  const expected = await sha256Hex(base);
+  return (q.signature || "").toLowerCase() === expected.toLowerCase();
+}
+
+/* ========================
+   MAIN FLOWS
+   ======================== */
+
+// Start payment — POST to init, then redirect to hosted page
+async function startPayment(){
+  if(!confirm("Are you sure you want to add the selected services?")) return;
+
+  const merchantRefNum = "NU-" + Date.now(); // unique per order
+
+  const req = {
+    merchantCode: MERCHANT_CODE,
+    merchantRefNum,
+    customerMobile: CUSTOMER.customerMobile,
+    customerEmail:  CUSTOMER.customerEmail,
+    customerName:   CUSTOMER.customerName,
+    customerProfileId: CUSTOMER.customerProfileId,
+    language: "en-gb",
+    chargeItems: CHARGE_ITEMS,
+    returnUrl: RETURN_URL,
+    authCaptureModePayment: false
+  };
+
+  req.signature = await buildRequestSignature({
+    merchantCode: req.merchantCode,
+    merchantRefNum: req.merchantRefNum,
+    customerProfileId: req.customerProfileId,
+    returnUrl: req.returnUrl,
+    chargeItems: req.chargeItems
+  });
+
+  setDebug(req, "Init Request");
+
+  const resp = await fetch(INIT_ENDPOINT, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Accept": "application/json, text/plain, */*" },
+    body: JSON.stringify(req)
+  });
+
+  if (!resp.ok) {
+    const raw = await resp.text().catch(()=> "");
+    setStatus(`<p class="err"><strong>Init failed</strong> (${resp.status})</p><pre>${escapeHtml(raw)}</pre>`);
+    throw new Error(`Init request failed (${resp.status}): ${raw}`);
+  }
+
+  let paymentUrl = "";
+  const ctype = (resp.headers.get("content-type") || "").toLowerCase();
+
+  try {
+    if (ctype.includes("application/json")) {
+      const data = await resp.json();
+      setDebug(data, "Init Response (JSON)");
+      paymentUrl = data.paymentLink || data.paymentUrl || data.redirectUrl || data.redirectTo || "";
+    } else {
+      const text = (await resp.text()).trim();
+      setDebug(text, "Init Response (Text)");
+      if (text.startsWith("http://") || text.startsWith("https://")) {
+        paymentUrl = text;
+      } else {
+        // Attempt JSON parse if server mislabels content-type
+        try {
+          const data = JSON.parse(text);
+          setDebug(data, "Init Response (Parsed JSON from text)");
+          paymentUrl = data.paymentLink || data.paymentUrl || data.redirectUrl || data.redirectTo || "";
+        } catch {
+          throw new Error("Unexpected init response:\n" + text);
+        }
+      }
+    }
+  } catch (e) {
+    setStatus(`<p class="err"><strong>Could not parse init response.</strong></p><pre>${escapeHtml(String(e))}</pre>`);
+    throw e;
+  }
+
+  if (!paymentUrl) {
+    setStatus(`<p class="err"><strong>No redirect URL found in init response.</strong></p>`);
+    throw new Error("No redirect URL found in init response.");
+  }
+
+  // Redirect to Fawry
+  window.location.href = paymentUrl;
+}
+
+// Handle Fawry return on this page
+async function handleReturn(){
+  const q = qparams();
+  if (!("orderStatus" in q) && !("statusCode" in q)) return; // not a return
+
+  setDebug(q, "Return Query Parameters");
+  setStatus(`<p>Processing return...</p>`);
+
+  let signatureOk = false;
+  try { signatureOk = await verifyReturnSignature(q); } catch(e){ signatureOk = false; }
+
+  const paid = String(q.orderStatus || "").toUpperCase() === "PAID";
+
+  let html = `<h3>Payment Result</h3>
+    <p><strong>Status:</strong> ${escapeHtml(q.orderStatus || q.statusDescription || "UNKNOWN")}<br/>
+    <strong>Signature valid:</strong> ${signatureOk ? '<span class="ok">YES</span>' : '<span class="warn">NO</span>'}</p>`;
+
+  if (paid && signatureOk) {
+    setStatus(html + `<p class="ok"><strong>Proceeding…</strong></p>`);
+    await add_service({
+      merchantRefNumber: q.merchantRefNumber,
+      amount: q.paymentAmount || q.orderAmount
+    });
+  } else if (paid && !signatureOk) {
+    setStatus(html + `<p class="warn"><strong>Paid, but signature did not verify.</strong> Please confirm via your server/webhook or Status API.</p>`);
+  } else {
+    setStatus(html + `<p class="err"><strong>Not paid or cancelled.</strong></p>`);
+  }
+}
+
+// Your app hook when payment is confirmed
+async function add_service({ merchantRefNumber, amount }){
+  // TODO: Replace with your real integration:
+  // Example: POST to your backend to enable services
+  // await fetch("/add_service", {
+  //   method: "POST",
+  //   headers: { "Content-Type": "application/json" },
+  //   body: JSON.stringify({ ref: merchantRefNumber, amount })
+  // });
+
+  alert("✅ Payment confirmed. Call your Add Service logic now.\nRef: " + merchantRefNumber + "\nAmount: " + amount);
+}
+
+// Wire up
+document.getElementById("payBtn").addEventListener("click", () => {
+  startPayment().catch(err => {
+    console.error(err);
+    alert("Could not start payment. See page for details.");
+  });
+});
+document.getElementById("resetBtn").addEventListener("click", () => {
+  window.history.replaceState({}, "", window.location.pathname);
+  window.location.reload();
+});
+
+// If we were redirected back from Fawry, process now
+handleReturn();
+</script>
+
+</body>
+</html>
